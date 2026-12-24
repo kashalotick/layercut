@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.hyperframes/
+
+# Фото й результати: важкі, у git не потрібні
+raw/
+out/
+*.mp4

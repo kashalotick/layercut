@@ -8,14 +8,15 @@ import torch
 from PIL import Image
 
 from layercut import cli, modes
-from layercut.classic import DepthSplit, FastFill, split_level
-from layercut.core import Pipeline, Plate, composite
+from layercut.classic import DepthSplit, FastFill, clean_border, split_level
+from layercut.core import Cut, Pipeline, Plate, composite
 from layercut.hyperframes import MOTIONS, Animation, layer_tween, photo_offset, write_composition
 from layercut.imaging import depth_matte
 from layercut.lama import BigLama, LamaFill
 from layercut.models import Detection, Sam2, complete, main_subjects, nearer_than, subject_score
-from layercut.objects import WholeObjects, cut_points
-from layercut.project import Manifest
+from layercut.objects import WholeObjects, cut_points, drop_cut_strips, drop_invented
+from layercut.planes import SubjectPlanes
+from layercut.project import Manifest, parallax
 
 H, W = 120, 160
 
@@ -37,17 +38,13 @@ class FakeDepth:
 
 
 class FakeSubject:
-    name = "front"
-
     def cut(self, plate):
-        return (plate.depth > 0.8).astype(np.float32)
+        return [Cut("front", (plate.depth > 0.8).astype(np.float32))]
 
 
 class NoSubject:
-    name = "front"
-
     def cut(self, plate):
-        return None
+        return []
 
 
 def fake_mode(subject=FakeSubject):
@@ -80,7 +77,7 @@ def test_any_number_of_layers():
             self.name, self.level = name, level
 
         def cut(self, plate):
-            return (plate.depth > self.level).astype(np.float32)
+            return [Cut(self.name, (plate.depth > self.level).astype(np.float32))]
 
     cutters = [Band(f"l{i}", level) for i, level in enumerate((0.8, 0.6, 0.4, 0.2))]
     ramp = np.tile(np.linspace(0, 1, W, dtype=np.float32), (H, 1))
@@ -105,7 +102,7 @@ def test_fill_stays_in_range_for_depth():
 
 def test_flat_depth_gives_no_mid_layer():
     flat = np.full((H, W), 0.4, np.float32)
-    assert DepthSplit().cut(Plate(scene()[0], flat, np.ones((H, W), bool))) is None
+    assert DepthSplit().cut(Plate(scene()[0], flat, np.ones((H, W), bool))) == []
 
 
 def test_person_beats_objects_and_group_stays_together():
@@ -223,6 +220,106 @@ def test_table_crossing_the_border_is_not_an_object():
 def test_no_questions_where_the_border_follows_a_depth_jump():
     _, depth = scene()
     assert cut_points((depth > 0.8).astype(np.float32), depth, np.ones((H, W), bool), 48) == []
+
+
+def bar_scene(torn):
+    """Стіна (ближня) і планка від неї; torn — планка віддаляється й переходить поріг 0.5."""
+    depth = np.full((480, 640), 0.1, np.float32)
+    depth[:, :160] = 0.8
+    depth[235:246, 160:560] = np.linspace(0.8, 0.3, 400, dtype=np.float32) if torn else 0.8
+    return depth, (depth > 0.5).astype(np.float32), np.ones(depth.shape, bool)
+
+
+def test_torn_bar_goes_back_to_the_layer_with_its_other_half():
+    depth, alpha, real = bar_scene(torn=True)
+    assert alpha[240, 250] == 1 and alpha[240, 520] == 0  # поріг справді розірвав планку
+    result = drop_cut_strips(alpha, depth, real)
+    assert result[230:250, 180:].max() == 0
+    assert result[:, :160].min() == 1  # стіна ціла
+
+
+def test_whole_bar_stays():
+    depth, alpha, real = bar_scene(torn=False)
+    assert (drop_cut_strips(alpha, depth, real) == alpha).all()
+
+
+def people_scene():
+    """Бочка скраю (найближча), людина, друга людина далі; усе не торкається одне одного."""
+    depth = np.full((240, 320), 0.05, np.float32)
+    barrel, first, second = (np.zeros(depth.shape, bool) for _ in range(3))
+    barrel[160:230, 5:55] = True
+    first[80:230, 110:160] = True
+    second[100:200, 220:250] = True
+    for mask, level in ((barrel, 0.95), (first, 0.7), (second, 0.4)):
+        depth[mask] = level
+    plate = Plate(np.zeros((*depth.shape, 3), np.uint8), depth, np.ones(depth.shape, bool))
+    return plate, barrel, first, second
+
+
+def planes_for(*people):
+    cutter = SubjectPlanes(FakeSam(*people))
+    cutter.find = lambda plate: [np.where(p, 8, -8).astype(np.float32) for p in people]
+    return cutter
+
+
+def test_foreground_and_each_person_get_their_own_layer():
+    plate, barrel, first, second = people_scene()
+    cuts = planes_for(second, first).cut(plate)
+    assert [c.name for c in cuts] == ["near", "front", "front2"]
+    for cut, own in zip(cuts, (barrel, first, second)):
+        assert cut.alpha[own].mean() > 0.9
+        for other in (barrel, first, second):
+            if other is not own:
+                assert cut.alpha[other].max() < 0.1
+
+
+def test_people_at_the_same_distance_share_a_layer():
+    plate, barrel, first, second = people_scene()
+    plate.depth[second] = 0.65
+    assert [c.name for c in planes_for(second, first).cut(plate)] == ["near", "front"]
+
+
+def test_thing_in_hands_moves_with_the_person():
+    plate, _, first, _ = people_scene()
+    held = np.zeros(first.shape, bool)
+    held[150:200, 158:200] = True
+    plate.depth[held] = 0.85
+    front = next(c for c in planes_for(first).cut(plate) if c.name == "front")
+    assert front.alpha[155:195, 165:195].min() > 0.9
+
+
+def test_planes_are_taken_from_the_nearest():
+    values = np.concatenate([np.full(500, v, np.float32) for v in (0.1, 0.3, 0.6, 0.9)])
+    assert 0.6 < split_level(values, planes=4) <= 0.9
+    assert split_level(values, planes=3) > 0.3
+
+
+def test_extra_plane_needs_a_real_gap():
+    rgb, stepped = scene()
+    real = np.ones((H, W), bool)
+    slope = np.tile(np.linspace(0, 1, H, dtype=np.float32)[:, None], (1, W))
+    assert clean_border((stepped > 0.8).astype(np.float32), stepped, real) == 1
+    assert clean_border((slope > 0.5).astype(np.float32), slope, real) == 0
+    assert DepthSplit(clean=0.7).cut(Plate(rgb, stepped, real))
+    assert DepthSplit(clean=0.7).cut(Plate(rgb, slope, real)) == []
+    assert DepthSplit().cut(Plate(rgb, slope, real))  # fast ріже й похиле
+
+
+def test_blob_without_real_pixels_is_dropped():
+    alpha = np.zeros((H, W), np.float32)
+    alpha[10:40, 10:40] = alpha[60:90, 60:90] = 1
+    real = np.ones((H, W), bool)
+    real[60:90, 60:90] = False
+    result = drop_invented(alpha, real)
+    assert result[20, 20] == 1 and result[60:90, 60:90].max() == 0
+
+
+def test_speed_follows_real_distance_and_never_goes_backwards():
+    assert parallax([0.0, 0.3, 0.9]) == [0.2, 0.6, 1.0]
+    speeds = parallax([0.0, 0.1, 0.7, 0.68, 1.0])
+    assert speeds[0] == 0.2 and speeds[-1] == 1.0
+    assert all(a < b for a, b in zip(speeds, speeds[1:]))
+    assert speeds[2] - speeds[1] > speeds[3] - speeds[2]
 
 
 class FakeLama(torch.nn.Module):

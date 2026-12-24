@@ -39,11 +39,15 @@ class DepthEstimator(Protocol):
         """Глибина 0..1 (1 = найближче) у розмірі фото."""
 
 
-class Cutter(Protocol):
+@dataclass(frozen=True)
+class Cut:
     name: str
+    alpha: np.ndarray  # H×W, float32, 0..1
 
-    def cut(self, plate: Plate) -> np.ndarray | None:
-        """Альфа 0..1 шару, який треба зняти, або None, якщо знімати нічого."""
+
+class Cutter(Protocol):
+    def cut(self, plate: Plate) -> list[Cut]:
+        """Шари, які треба зняти, від найближчого; порожній список — знімати нічого."""
 
 
 class Filler(Protocol):
@@ -62,11 +66,9 @@ class Pipeline:
         plate = Plate(rgb, depth, np.ones(depth.shape, bool))
         layers: list[Layer] = []
         for cutter in self.cutters:
-            alpha = cutter.cut(plate)
-            if alpha is None:
-                continue
-            layers.append(_make_layer(cutter.name, plate, alpha))
-            plate = self.filler.fill(plate, alpha)
+            for cut in cutter.cut(plate):
+                layers.append(_make_layer(cut.name, plate, cut.alpha))
+                plate = self.filler.fill(plate, cut.alpha)
         layers.append(_make_layer("back", plate, np.ones(depth.shape, np.float32)))
         return LayerStack(layers[::-1], depth)
 
@@ -75,7 +77,11 @@ def _make_layer(name: str, plate: Plate, alpha: np.ndarray) -> Layer:
     a = np.round(np.clip(alpha, 0, 1) * 255).astype(np.uint8)
     rgb = plate.rgb.copy()
     rgb[a == 0] = 0  # невидимі пікселі лише роздувають PNG
-    return Layer(name, np.dstack([rgb, a]), float(np.average(plate.depth, weights=alpha)))
+    # Глибину шару рахуємо за справжніми пікселями: домальовані лише припущення.
+    weights = alpha * plate.real
+    if weights.sum() < 1:
+        weights = alpha
+    return Layer(name, np.dstack([rgb, a]), float(np.average(plate.depth, weights=weights)))
 
 
 def composite(layers: Sequence[Layer]) -> np.ndarray:

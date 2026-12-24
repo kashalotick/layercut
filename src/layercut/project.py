@@ -61,19 +61,34 @@ def subject_box(stack: LayerStack) -> list[float] | None:
     return [round(float(v), 4) for v in (xs[0] / w, ys[0] / h, (xs[-1] + 1) / w, (ys[-1] + 1) / h)]
 
 
-def parallax_for(index: int, count: int, back: float = 0.2) -> float:
-    return 1.0 if count < 2 else round(back + (1 - back) * index / (count - 1), 3)
+def parallax(depths: list[float], back: float = 0.2) -> list[float]:
+    """Швидкість кожного шару, від найдальшого: back … 1.
+
+    Коли шарів багато, половину вирішує справжня глибина: двоє людей майже на одній
+    відстані й рухаються майже однаково. Другу половину — порядок, щоб шари не злиплися.
+    """
+    count = len(depths)
+    if count < 2:
+        return [1.0] * count
+    place = np.arange(count) / (count - 1)
+    if count > 3:
+        ordered = np.maximum.accumulate(depths)
+        spread = ordered[-1] - ordered[0]
+        if spread > 0:
+            place = (place + (ordered - ordered[0]) / spread) / 2
+    return [round(float(back + (1 - back) * p), 3) for p in place]
 
 
 def write_project(folder: Path, stack: LayerStack, source: str, mode: str) -> Manifest:
     assets = folder / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     infos = []
+    speeds = parallax([layer.depth for layer in stack.layers])
     for i, layer in enumerate(stack.layers):
         file = f"assets/{i:02d}_{layer.name}.png"
         save_png(folder / file, layer.rgba)
         infos.append(
-            LayerInfo(layer.name, file, round(layer.depth, 3), parallax_for(i, len(stack.layers)))
+            LayerInfo(layer.name, file, round(layer.depth, 3), speeds[i])
         )
     save_png(folder / "depth.png", np.round(stack.depth * 255).astype(np.uint8))
     h, w = stack.depth.shape

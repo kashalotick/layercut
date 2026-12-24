@@ -1,4 +1,4 @@
-"""Щоб предмет не ділився між шарами: лампа, рама чи моток мотузки їдуть цілими."""
+"""Щоб предмет не ділився між шарами: лампа, моток мотузки чи віконна рама їдуть цілими."""
 
 from __future__ import annotations
 
@@ -30,6 +30,10 @@ class WholeObjects:
 
     def __call__(self, plate: Plate, alpha: np.ndarray, protected: np.ndarray | None) -> np.ndarray:
         usable = plate.real if protected is None else plate.real & ~protected
+        alpha = self.move_objects(plate, alpha, usable, protected)
+        return drop_invented(drop_cut_strips(alpha, plate.depth, usable), plate.real)
+
+    def move_objects(self, plate, alpha, usable, protected) -> np.ndarray:
         points = cut_points(alpha, plate.depth, usable, self.MAX_POINTS)
         if not points:
             return alpha
@@ -119,3 +123,44 @@ def cut_points(
     points = list(picked.values())
     step = max(1, -(-len(points) // limit))
     return points[::step]
+
+
+def drop_invented(alpha: np.ndarray, real: np.ndarray, min_real: float = 0.15) -> np.ndarray:
+    """Прибирає окремі плями, які майже повністю складаються з домальованого."""
+    count, labels = cv2.connectedComponents((alpha > 0.02).astype(np.uint8), connectivity=8)
+    total = np.bincount(labels.ravel(), weights=alpha.ravel(), minlength=count)
+    seen = np.bincount(labels.ravel(), weights=(alpha * real).ravel(), minlength=count)
+    drop = seen < min_real * total
+    drop[0] = False
+    return np.where(drop[labels], 0, alpha).astype(np.float32) if drop.any() else alpha
+
+
+def drop_cut_strips(alpha: np.ndarray, depth: np.ndarray, usable: np.ndarray) -> np.ndarray:
+    """Прибирає з шару обірвані шматки тонкого: рам, щогл, парканів.
+
+    Довга рама плавно наближається до камери, і поріг глибини рве її посередині планки.
+    Якщо тонка смужка обривається там, де глибина не стрибає, її продовження лишилося
+    в дальньому шарі, тож віддаємо туди й смужку.
+    """
+    side = max(alpha.shape)
+    near = (alpha > 0.5).astype(np.uint8)
+    solid = cv2.morphologyEx(near, cv2.MORPH_OPEN, ellipse(max(2, side // 80)))
+    grown = cv2.dilate(solid, ellipse(max(1, side // 400)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(near & (1 - grown), connectivity=8)
+
+    window = ellipse(max(1, side // 200))
+    jump = cv2.dilate(depth, window) - cv2.erode(depth, window)
+    edge = (near > 0) & (cv2.erode(near, ellipse(1), borderValue=1) == 0)
+    outline = np.bincount(labels[edge], minlength=count)
+    open_end = np.bincount(labels[edge & (jump < 0.04) & usable], minlength=count)
+
+    long = np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]) >= side / 40
+    # Обірваний лише кінець: решта контуру — справжній край предмета.
+    torn = (open_end >= 3) & (open_end < 0.5 * outline)
+    drop = long & torn
+    drop[0] = False
+    if not drop.any():
+        return alpha
+    # Разом з облямівкою, але не зачіпаючи суцільного сусіда.
+    gone = cv2.dilate(drop[labels].astype(np.uint8), ellipse(max(1, side // 200))) & (1 - solid)
+    return np.where(gone > 0, 0, alpha).astype(np.float32)

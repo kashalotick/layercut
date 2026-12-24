@@ -5,17 +5,21 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .core import Plate
+from .core import Cut, Plate
 from .imaging import depth_matte, ellipse, scaled
 
 
-def split_level(values: np.ndarray, reach: float = 0.08) -> float:
-    """Поріг між ближнім і дальнім: Оцу, зсунутий у найближчу западину гістограми.
+def split_level(values: np.ndarray, reach: float = 0.08, planes: int = 2) -> float:
+    """Поріг, за яким починається найближчий із кількох планів.
 
-    Сам Оцу може пройти точно крізь предмет і розрізати його між двома шарами.
+    Метод Оцу, зсунутий у найближчу западину гістограми: сам він може пройти точно крізь
+    предмет і розрізати його між двома шарами.
     """
     as_byte = (values * 255).astype(np.uint8)
-    otsu, _ = cv2.threshold(as_byte, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if planes == 2:
+        otsu, _ = cv2.threshold(as_byte, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    else:
+        otsu = nearest_plane_start(as_byte, planes)
     counts = np.bincount(as_byte.ravel(), minlength=256).astype(np.float32)
     counts = cv2.GaussianBlur(counts[None], (0, 0), 3)[0]
     lo, hi = max(1, int(otsu - reach * 255)), min(254, int(otsu + reach * 255))
@@ -25,18 +29,43 @@ def split_level(values: np.ndarray, reach: float = 0.08) -> float:
     return float(empty[np.argmin(np.abs(empty - otsu))]) / 255
 
 
+def nearest_plane_start(as_byte: np.ndarray, planes: int, bins: int = 64) -> float:
+    """Оцу для кількох планів: ділить глибини на групи з найменшим розкидом усередині."""
+    counts = np.bincount(as_byte.ravel() // (256 // bins), minlength=bins).astype(np.float64)
+    values = np.arange(bins, dtype=np.float64)
+    n = np.concatenate([[0], np.cumsum(counts)])
+    s = np.concatenate([[0], np.cumsum(counts * values)])
+    # score[k][j] — найкращий поділ перших j комірок на k груп (більше = краще).
+    a, b = np.triu_indices(bins + 1, 1)
+    gain = np.full((bins + 1, bins + 1), -np.inf)
+    weight = n[b] - n[a]
+    gain[a, b] = np.where(weight > 0, (s[b] - s[a]) ** 2 / np.maximum(weight, 1), 0)
+    score, last = gain[0], np.zeros(bins + 1, int)
+    for _ in range(planes - 1):
+        options = score[:, None] + gain
+        last = options.argmax(axis=0)
+        score = options.max(axis=0)
+    return float(last[bins] * (256 // bins))
+
+
 class DepthSplit:
     """Знімає все, що ближче за поріг. Поріг шукає сам."""
 
     MIN_SHARE = 0.03  # менший шар не вартий окремого файлу
     MIN_RANGE = 0.08  # решта кадру практично пласка
 
-    def __init__(self, name: str = "mid", feather: float = 0.05, tidy=None):
+    def __init__(self, name: str = "mid", feather: float = 0.05, tidy=None, planes: int = 2, clean: float = 0):
         self.name = name
+        self.planes = planes  # на скільки планів ділити те, що лишилося; знімаємо найближчий
+        self.clean = clean  # яка частка межі має йти по стрибку глибини; 0 — не перевіряти
         self.feather = feather
         self.tidy = tidy  # див. objects.WholeObjects
 
-    def cut(self, plate: Plate) -> np.ndarray | None:
+    def cut(self, plate: Plate) -> list[Cut]:
+        alpha = self._alpha(plate)
+        return [] if alpha is None else [Cut(self.name, alpha)]
+
+    def _alpha(self, plate: Plate) -> np.ndarray | None:
         # Домальоване ні на що не впливає: інакше шар міг би складатися з самих вигадок.
         real = plate.real
         if real.mean() < self.MIN_SHARE:
@@ -45,13 +74,31 @@ class DepthSplit:
         if hi - lo < self.MIN_RANGE:
             return None
         norm = np.clip((plate.depth - lo) / (hi - lo), 0, 1)
-        t = split_level(norm[real])
+        t = split_level(norm[real], planes=self.planes)
         # На різкому контурі глибини край виходить різким, на похилій підлозі — м'яким.
         alpha = depth_matte(norm.astype(np.float32), t, self.feather)
+        if self.clean and clean_border(alpha, norm, real) < self.clean:
+            return None
         if self.tidy is not None:
             alpha = self.tidy(plate, alpha, None)
         share = alpha[real].sum() / alpha.size
         return alpha if self.MIN_SHARE <= share <= 1 - self.MIN_SHARE else None
+
+
+def clean_border(alpha: np.ndarray, depth: np.ndarray, real: np.ndarray) -> float:
+    """Яка частка межі шару йде по стрибку глибини (depth — 0..1 у межах того, що лишилося).
+
+    Решта межі проходить крізь щось суцільне: стіну, стіл, шибку. Такий шар краще не знімати.
+    """
+    side = max(alpha.shape)
+    near = (alpha > 0.5).astype(np.uint8)
+    edge = (near > 0) & (cv2.erode(near, ellipse(1), borderValue=1) == 0)
+    edge &= cv2.erode(real.astype(np.uint8), ellipse(max(1, side // 100))) > 0
+    if edge.sum() < side / 20:
+        return 0.0
+    window = ellipse(max(1, side // 200))
+    jump = cv2.dilate(depth, window) - cv2.erode(depth, window)
+    return float((jump[edge] > 0.15).mean())
 
 
 def _inpaint(img: np.ndarray, hole: np.ndarray) -> np.ndarray:

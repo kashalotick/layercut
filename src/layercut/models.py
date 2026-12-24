@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 import torch
 
-from .core import Plate
+from .core import Cut, Plate
 from .device import pick_device
 from .imaging import depth_matte, ellipse, guided_filter, smoothstep
 
@@ -178,24 +178,30 @@ class Sam2Subject:
         self.tidy = tidy
         self.detector = ObjectDetector()
 
-    def cut(self, plate: Plate) -> np.ndarray | None:
-        encoded = self.sam.encode(plate.rgb)
-        logits = self._by_detection(plate, encoded)
-        if logits is None:
-            logits = self._by_grid(plate, encoded)
-        if logits is None:
-            return None
-        alpha = self.sam.refine(plate.rgb, logits)
+    def cut(self, plate: Plate) -> list[Cut]:
+        found = self.find(plate)
+        if not found:
+            return []
+        alpha = self.sam.refine(plate.rgb, np.max(found, axis=0))
         near = nearer_than(alpha, plate.depth)
         if self.tidy is not None:
             near = self.tidy(plate, near, alpha > 0.5)
-        return np.maximum(alpha, near)
+        return [Cut(self.name, np.maximum(alpha, near))]
 
-    def _by_detection(self, plate: Plate, encoded: list[torch.Tensor]) -> np.ndarray | None:
+    def find(self, plate: Plate) -> list[np.ndarray]:
+        """Логіти маски кожного головного об'єкта окремо."""
+        encoded = self.sam.encode(plate.rgb)
+        found = self._by_detection(plate, encoded)
+        if not found:
+            grid = self._by_grid(plate, encoded)
+            found = [] if grid is None else [grid]
+        return found
+
+    def _by_detection(self, plate: Plate, encoded: list[torch.Tensor]) -> list[np.ndarray]:
         h, w = plate.depth.shape
         subjects = main_subjects(self.detector.detect(plate.rgb))
         if not subjects:
-            return None
+            return []
         boxes, centers = [], []
         for d in subjects:
             x0, y0, x1, y1 = d.box
@@ -211,14 +217,12 @@ class Sam2Subject:
         best, _ = self.sam.masks(encoded, (h, w), False, **prompts)
         options, ious = self.sam.masks(encoded, (h, w), True, **prompts)
         depth = cv2.resize(plate.depth, best.shape[:1:-1], interpolation=cv2.INTER_AREA)
-        merged = np.max(
-            [
-                complete(base[0], [m for m, iou in zip(more, scores) if iou >= 0.8], depth)
-                for base, more, scores in zip(best, options, ious)
-            ],
-            axis=0,
-        )
-        return merged if self.MIN_AREA <= (merged > 0).mean() <= self.MAX_AREA else None
+        found = [
+            complete(base[0], [m for m, iou in zip(more, scores) if iou >= 0.8], depth)
+            for base, more, scores in zip(best, options, ious)
+        ]
+        share = (np.max(found, axis=0) > 0).mean()
+        return found if self.MIN_AREA <= share <= self.MAX_AREA else []
 
     def _by_grid(self, plate: Plate, encoded: list[torch.Tensor]) -> np.ndarray | None:
         h, w = plate.depth.shape
